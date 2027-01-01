@@ -14,14 +14,18 @@
 #include <functional>
 #include <string>
 #include <vector>
+#include <cmath>
+#include <map>
+namespace Gdiplus { using std::min; using std::max; }
+#include <gdiplus.h>
 using namespace winrt::Windows::Media::Control;
 namespace fs = std::filesystem;
 using std::wstring;
 
-struct { int left=0, w=26, h=130, pos=40, open=200, close=600, alpha=245, clip=1; } cfg;
+struct { int left=0, w=26, h=130, pos=40, open=200, close=600, alpha=245, clip=1, accent=0; } cfg;
 struct Opt { const wchar_t* name; int* v; int step, lo, hi; };
 Opt opts[] = {{L"Left side",&cfg.left,1,0,1},{L"Width",&cfg.w,4,14,60},{L"Height",&cfg.h,20,60,300},{L"Position %",&cfg.pos,10,0,90},
- {L"Open delay ms",&cfg.open,100,10,1500},{L"Close delay ms",&cfg.close,200,100,3000},{L"Opacity",&cfg.alpha,15,80,255},{L"Save clipboard",&cfg.clip,1,0,1}};
+ {L"Open delay ms",&cfg.open,100,10,1500},{L"Close delay ms",&cfg.close,200,100,3000},{L"Opacity",&cfg.alpha,15,80,255},{L"Save clipboard",&cfg.clip,1,0,1},{L"Accent colour",&cfg.accent,1,0,3}};
 struct Btn { RECT r; std::function<void()> click, alt; };
 std::vector<Btn> btns;
 HWND win; HDC dc; HTHUMBNAIL thumb; RECT liveRect; HWND liveSrc;
@@ -110,44 +114,111 @@ void capture(){
   auto v=shelf(); for(size_t i=20;i<v.size();i++) fs::remove(v[i]);
 }
 
-void place(){
+float cw,ch,vw,vh,ca,slide; int tw,th; UINT rate; bool busy;
+int dy(){ return int(slide*slide*18); }
+void animate(UINT ms){ if(ms!=rate){ rate=ms; SetTimer(win,4,ms,nullptr); } }
+bool step(){ // spring towards the target size
   RECT a; SystemParametersInfoW(SPI_GETWORKAREA,0,&a,0);
-  int w=S(cfg.w), h=S(playing?cfg.h*7/5:cfg.h);
-  if(isOpen){ w=S(tab==1&&live?560:340); h=S(tab==0?190:tab==1?(live?580:240):tab==2?520:tab==3?240:480); }
+  vw=(vw+(tw-cw)*.16f)*.68f; cw+=vw; vh=(vh+(th-ch)*.16f)*.68f; ch+=vh;
+  float ta=isOpen?250.f:(float)cfg.alpha; ca+=(ta-ca)*.2f;
+  bool moving=fabs(tw-cw)>.6f||fabs(th-ch)>.6f||fabs(vw)>.3f||fabs(vh)>.3f||fabs(ta-ca)>1;
+  if(!moving){ cw=(float)tw; ch=(float)th; vw=vh=0; ca=ta; }
+  int w=std::max(1,(int)std::lround(cw)), h=std::max(1,(int)std::lround(ch));
   int x=cfg.left?a.left:a.right-w;
-  int y=std::max((int)a.top,std::min<int>(a.top+(a.bottom-a.top)*cfg.pos/100,(int)a.bottom-h));
-  SetWindowPos(win,HWND_TOPMOST,x,y,w,h,SWP_NOACTIVATE);
-  int r=S(36);
-  SetWindowRgn(win,CreateRoundRectRgn(cfg.left?-r:0,0,cfg.left?w+1:w+r,h+1,r,r),TRUE);
-  SetLayeredWindowAttributes(win,0,(BYTE)(isOpen?250:cfg.alpha),LWA_ALPHA);
-  InvalidateRect(win,nullptr,FALSE);
+  int y=std::max<int>(a.top,std::min<int>(a.top+(a.bottom-a.top)*cfg.pos/100,a.bottom-h));
+  static RECT last{}; RECT now{x,y,w,h};
+  if(!EqualRect(&now,&last)){ last=now; int r=S(36);
+    SetWindowPos(win,HWND_TOPMOST,x,y,w,h,SWP_NOACTIVATE);
+    SetWindowRgn(win,CreateRoundRectRgn(cfg.left?-r:0,0,cfg.left?w+1:w+r,h+1,r,r),TRUE); }
+  SetLayeredWindowAttributes(win,0,(BYTE)ca,LWA_ALPHA);
+  return moving;
+}
+void tick(){
+  bool moving=step(); slide*=.82f; if(slide<.03f) slide=0;
+  InvalidateRect(win,nullptr,FALSE); UpdateWindow(win);
+  if(moving||slide>0||busy) animate(15);
+  else if(playing) animate(40);
+  else { KillTimer(win,4); rate=0; }
+}
+void place(){
+  tw=S(cfg.w); th=S(playing?cfg.h*7/5:cfg.h);
+  if(isOpen){ tw=S(tab==1&&live?560:340); th=S(tab==0?190:tab==1?(live?580:240):tab==2?520:tab==3?240:515); }
+  static int last=-1; int state=isOpen?tab+1:0;
+  if(state!=last){ last=state; slide=1; }
+  InvalidateRect(win,nullptr,FALSE); animate(15);
 }
 
 void text(int x,int y,int w,int h,const wstring& s,UINT f=DT_LEFT){
-  RECT r{S(x),S(y),S(x+w),S(y+h)};
+  RECT r{S(x),S(y+dy()),S(x+w),S(y+dy()+h)};
   DrawTextW(dc,s.c_str(),-1,&r,f|DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
 }
-void button(int x,int y,int w,int h,const wstring& s,std::function<void()> f,std::function<void()> alt={}){
+Gdiplus::Color accent(int alpha=255){
+  static const COLORREF c[]={RGB(10,132,255),RGB(191,90,242),RGB(48,209,88),RGB(255,159,10)};
+  COLORREF v=c[cfg.accent]; return Gdiplus::Color(alpha,GetRValue(v),GetGValue(v),GetBValue(v));
+}
+void roundPath(Gdiplus::GraphicsPath& p,float x,float y,float w,float h,float d){
+  p.AddArc(x,y,d,d,180.f,90.f); p.AddArc(x+w-d,y,d,d,270.f,90.f);
+  p.AddArc(x+w-d,y+h-d,d,d,0.f,90.f); p.AddArc(x,y+h-d,d,d,90.f,90.f); p.CloseFigure();
+}
+void bars(float x,float y,float h,int n){
+  Gdiplus::Graphics g(dc); Gdiplus::SolidBrush b(accent()); double t=GetTickCount64()/1000.0;
+  for(int i=0;i<n;i++){ float a=playing?.25f+.75f*(float)fabs(sin(t*(4+i*1.7)+i)):.2f;
+    g.FillRectangle(&b,x+i*S(5),y-h*a/2,(float)S(3),h*a); }
+  if(playing) busy=busy||isOpen&&slide>0;
+}
+void pill(RECT c){
+  if(playing){ bars(c.right/2.f-S(6),c.bottom/2.f,(float)S(22),3); return; }
+  Gdiplus::Graphics g(dc); g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+  Gdiplus::GraphicsPath p; roundPath(p,c.right/2.f-S(2),c.bottom/2.f-S(16),(float)S(4),(float)S(32),(float)S(4));
+  Gdiplus::SolidBrush b(accent(220)); g.FillPath(&b,&p);
+}
+void backdrop(RECT c){
+  using namespace Gdiplus;
+  Graphics g(dc); g.SetSmoothingMode(SmoothingModeAntiAlias);
+  LinearGradientBrush bg(Point(0,0),Point(c.right+1,c.bottom+1),Color(255,34,34,44),Color(255,8,8,12));
+  g.FillRectangle(&bg,0,0,(int)c.right,(int)c.bottom);
+  LinearGradientBrush top(Point(0,0),Point(0,S(70)),accent(55),accent(0));
+  g.FillRectangle(&top,0,0,(int)c.right,S(69));
+  float d=(float)S(36); GraphicsPath p;
+  roundPath(p,cfg.left?-d:.5f,.5f,c.right+d-1,c.bottom-1.5f,d);
+  Pen pen(Color(70,255,255,255),1.2f); g.DrawPath(&pen,&p);
+}
+std::map<int,float> glow;
+void button(int x,int y,int w,int h,const wstring& s,std::function<void()> f,std::function<void()> alt={},bool active=false){
+  using namespace Gdiplus;
+  float& a=glow[x*10000+y]; y+=dy();
+  POINT m; GetCursorPos(&m); ScreenToClient(win,&m);
   RECT r{S(x),S(y),S(x+w),S(y+h)};
-  SelectObject(dc,GetStockObject(DC_BRUSH)); SelectObject(dc,GetStockObject(DC_PEN));
-  SetDCBrushColor(dc,RGB(44,44,52)); SetDCPenColor(dc,RGB(84,84,96));
-  RoundRect(dc,r.left,r.top,r.right,r.bottom,S(16),S(16));
-  text(x+8,y,w-16,h,s,DT_CENTER);
+  float goal=PtInRect(&r,m)?1.f:0.f; a+=(goal-a)*.25f;
+  if(fabs(goal-a)>.02f) busy=true; else a=goal;
+  RECT v=r; OffsetRect(&v,0,-(int)(a*S(2))); // lift on hover
+  float mix=active?1.f:a*.6f; Color ac=accent();
+  auto blend=[&](int from,int to){ return BYTE(from+(to-from)*mix); };
+  {
+    Graphics g(dc); g.SetSmoothingMode(SmoothingModeAntiAlias); GraphicsPath p;
+    roundPath(p,(float)v.left,(float)v.top,(float)(v.right-v.left-1),(float)(v.bottom-v.top-1),(float)S(18));
+    LinearGradientBrush fill(Point(0,v.top-1),Point(0,v.bottom+1),
+      Color(255,blend(68,ac.GetR()),blend(68,ac.GetG()),blend(80,ac.GetB())),
+      Color(255,blend(34,ac.GetR()/2),blend(34,ac.GetG()/2),blend(42,ac.GetB()/2)));
+    g.FillPath(&fill,&p); Pen pen(Color(BYTE(50+a*90),255,255,255),1.f); g.DrawPath(&pen,&p);
+  }
+  InflateRect(&v,-S(6),0);
+  DrawTextW(dc,s.c_str(),-1,&v,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS|DT_NOPREFIX);
   btns.push_back({r,f,alt});
 }
 
 void draw(){
-  if(!isOpen){ RECT c; GetClientRect(win,&c); if(playing) DrawTextW(dc,L"\u266B",-1,&c,DT_CENTER|DT_VCENTER|DT_SINGLELINE); return; }
+  if(!isOpen){ RECT c; GetClientRect(win,&c); pill(c); return; }
   SYSTEMTIME t; GetLocalTime(&t); SYSTEM_POWER_STATUS ps; GetSystemPowerStatus(&ps);
   wchar_t b[64]; swprintf(b,64,L"%02d:%02d   %d/%d",t.wHour,t.wMinute,t.wDay,t.wMonth);
   text(16,8,200,24,b);
   if(ps.BatteryLifePercent<=100) text(230,8,94,24,std::to_wstring(ps.BatteryLifePercent)+L"%",DT_RIGHT);
-  text(16,36,308,24,song.empty()?L"Nothing playing":song);
+  text(16,36,278,24,song.empty()?L"Nothing playing":song); bars((float)S(304),(float)S(48+dy()),(float)S(18),4);
   auto ctl=[](int cmd){ try{ if(!media) return; auto s=media.GetCurrentSession(); if(!s) return;
     if(cmd<0) s.TrySkipPreviousAsync(); else if(cmd>0) s.TrySkipNextAsync(); else s.TryTogglePlayPauseAsync(); }catch(...){} };
   button(16,64,98,34,L"\u23EE",[=]{ctl(-1);}); button(121,64,98,34,L"\u23EF",[=]{ctl(0);}); button(226,64,98,34,L"\u23ED",[=]{ctl(1);});
   const wchar_t* names[]={L"\u2726 Claude",L"Shelf",L"Calc",L"\u2699"};
-  for(int i=0;i<4;i++) button(16+i*78,104,74,32,names[i],[=]{tab=tab==i+1?0:i+1; place();});
+  for(int i=0;i<4;i++) button(16+i*78,104,74,32,names[i],[=]{tab=tab==i+1?0:i+1; place();},{},tab==i+1);
   button(16,144,98,32,L"\u25C0 Desktop",[]{chord({VK_CONTROL,VK_LWIN,VK_LEFT});});
   button(121,144,98,32,awake?L"Awake \u2713":L"Keep awake",[]{awake=!awake; SetThreadExecutionState(awake?ES_CONTINUOUS|ES_DISPLAY_REQUIRED|ES_SYSTEM_REQUIRED:ES_CONTINUOUS);});
   button(226,144,98,32,L"Desktop \u25B6",[]{chord({VK_CONTROL,VK_LWIN,VK_RIGHT});});
@@ -184,10 +255,10 @@ void paint(){
   PAINTSTRUCT ps; HDC screen=BeginPaint(win,&ps); RECT c; GetClientRect(win,&c);
   dc=CreateCompatibleDC(screen); HBITMAP bmp=CreateCompatibleBitmap(screen,c.right,c.bottom);
   auto old=SelectObject(dc,bmp);
-  HBRUSH bg=CreateSolidBrush(RGB(14,14,18)); FillRect(dc,&c,bg); DeleteObject(bg);
+  backdrop(c);
   HFONT font=CreateFontW(-S(14),0,0,0,400,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Segoe UI");
   auto oldFont=SelectObject(dc,font); SetBkMode(dc,TRANSPARENT); SetTextColor(dc,RGB(245,245,247));
-  btns.clear(); draw();
+  busy=false; btns.clear(); draw();
   BitBlt(screen,0,0,c.right,c.bottom,dc,0,0,SRCCOPY);
   SelectObject(dc,oldFont); DeleteObject(font); SelectObject(dc,old); DeleteObject(bmp); DeleteDC(dc); EndPaint(win,&ps);
   // live view is composed by Windows (DWM), so it costs almost nothing
@@ -211,6 +282,7 @@ void refresh(){
     auto m=s.TryGetMediaPropertiesAsync().get();
     song=wstring(m.Title())+L"  "+wstring(m.Artist());
   }}catch(...){}
+  if(playing&&!rate) animate(40);
   if(!isOpen&&was!=playing) place(); else InvalidateRect(win,nullptr,FALSE);
 }
 
@@ -222,10 +294,11 @@ LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM w,LPARAM l){
   case WM_CLIPBOARDUPDATE: capture(); InvalidateRect(h,nullptr,FALSE); return 0;
   case WM_MOUSEMOVE:{
     TRACKMOUSEEVENT t{sizeof t,TME_LEAVE,h,0}; TrackMouseEvent(&t);
-    KillTimer(h,2); if(!isOpen) SetTimer(h,1,cfg.open,nullptr); return 0; }
-  case WM_MOUSELEAVE: KillTimer(h,1); SetTimer(h,2,cfg.close,nullptr); return 0;
+    KillTimer(h,2); animate(15); if(!isOpen) SetTimer(h,1,cfg.open,nullptr); return 0; }
+  case WM_MOUSELEAVE: animate(15); KillTimer(h,1); SetTimer(h,2,cfg.close,nullptr); return 0;
   case WM_TIMER:
     if(w==3){ refresh(); return 0; }
+    if(w==4){ tick(); return 0; }
     KillTimer(h,w); isOpen=w==1; place(); return 0;
   case WM_LBUTTONUP: case WM_RBUTTONUP:{
     if(thumb&&PtInRect(&liveRect,pt)){ // replay the click in the real window
@@ -258,6 +331,7 @@ int WINAPI wWinMain(HINSTANCE inst,HINSTANCE,PWSTR,int){
   SetProcessDPIAware();
   HDC s=GetDC(nullptr); k=GetDeviceCaps(s,LOGPIXELSX)/96.f; ReleaseDC(nullptr,s);
   winrt::init_apartment();
+  ULONG_PTR token; Gdiplus::GdiplusStartupInput gin; Gdiplus::GdiplusStartup(&token,&gin,nullptr);
   wchar_t app[MAX_PATH]; SHGetFolderPathW(nullptr,CSIDL_APPDATA,nullptr,0,app);
   dir=wstring(app)+L"\\SideNotch"; fs::create_directories(dir); settings(false);
   try{ media=GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get(); }catch(...){}
