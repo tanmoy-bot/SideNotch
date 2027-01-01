@@ -16,6 +16,10 @@
 #include <vector>
 #include <cmath>
 #include <map>
+#include <mmdeviceapi.h>
+#include <endpointvolume.h>
+#include <shlwapi.h>
+#include <winrt/Windows.Storage.Streams.h>
 namespace Gdiplus { using std::min; using std::max; }
 #include <gdiplus.h>
 using namespace winrt::Windows::Media::Control;
@@ -114,6 +118,7 @@ void capture(){
   auto v=shelf(); for(size_t i=20;i<v.size();i++) fs::remove(v[i]);
 }
 
+IAudioMeterInformation* meter; IAudioEndpointVolume* endVol; float level; int hud=-1; Gdiplus::Bitmap* art; DWORD tint=0xFF232327;
 float cw,ch,vw,vh,ca,slide; int tw,th; UINT rate; bool busy;
 int dy(){ return int(slide*slide*18); }
 void animate(UINT ms){ if(ms!=rate){ rate=ms; SetTimer(win,4,ms,nullptr); } }
@@ -134,6 +139,7 @@ bool step(){ // spring towards the target size
   return moving;
 }
 void tick(){
+  { float pk=0; if(meter) meter->GetPeakValue(&pk); level=std::max(std::sqrt(pk),level*.82f); }
   bool moving=step(); slide*=.82f; if(slide<.03f) slide=0;
   InvalidateRect(win,nullptr,FALSE); UpdateWindow(win);
   if(moving||slide>0||busy) animate(15);
@@ -149,7 +155,7 @@ void place(){
   if(state!=last){ last=state; slide=1; }
   InvalidateRect(win,nullptr,FALSE); animate(15);
 }
-void peek(const wstring& m){ note=m; peekUntil=GetTickCount64()+3000; place(); }
+void peek(const wstring& m){ hud=-1; note=m; peekUntil=GetTickCount64()+3000; place(); }
 void go(int t){ tab=t; place(); }
 
 void text(int x,int y,int w,int h,const wstring& s,UINT f=DT_LEFT,int size=14,COLORREF col=RGB(245,245,247),const wchar_t* face=L"Segoe UI"){
@@ -184,7 +190,7 @@ void btn(int x,int y,int w,int h,const wstring& s,DWORD top,DWORD bot,std::funct
 }
 void bars(float x,float y,float h,int n){
   static const DWORD c[]={0xFFFF375F,0xFFFF9F0A,0xFF30D158,0xFF0A84FF}; double t=GetTickCount64()/1000.0;
-  for(int i=0;i<n;i++){ float a=playing?.25f+.75f*(float)fabs(sin(t*(4+i*1.7)+i)):.2f;
+  for(int i=0;i<n;i++){ float a=.18f+.82f*level*(.55f+.45f*(float)fabs(sin(t*(5+i*2.1)+i)));
     fill(x+i*S(5),y-h*a/2,(float)S(3),h*a,(float)S(3),c[i%4],c[i%4]); }
 }
 void backdrop(RECT c){
@@ -204,6 +210,57 @@ void drag(wstring path){
     DWORD effect; SHDoDragDrop(win,data,nullptr,DROPEFFECT_COPY|DROPEFFECT_LINK,&effect); data->Release(); }
   item->Release();
 }
+void initAudio(){
+  if(meter){ meter->Release(); meter=nullptr; } if(endVol){ endVol->Release(); endVol=nullptr; }
+  IMMDeviceEnumerator* en; if(FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator),nullptr,CLSCTX_ALL,IID_PPV_ARGS(&en)))) return;
+  IMMDevice* dev;
+  if(SUCCEEDED(en->GetDefaultAudioEndpoint(eRender,eConsole,&dev))){
+    dev->Activate(__uuidof(IAudioMeterInformation),CLSCTX_ALL,nullptr,(void**)&meter);
+    dev->Activate(__uuidof(IAudioEndpointVolume),CLSCTX_ALL,nullptr,(void**)&endVol); dev->Release(); }
+  en->Release();
+}
+// live activities: volume and charger changes pop the island open
+void watch(){
+  static float lastVol=-1; static BOOL lastMute; static int lastAc=-1,n;
+  if(++n%30==0) initAudio(); // follow a change of output device
+  float v; BOOL mute;
+  if(endVol&&SUCCEEDED(endVol->GetMasterVolumeLevelScalar(&v))&&SUCCEEDED(endVol->GetMute(&mute))){
+    if(lastVol>=0&&(fabs(v-lastVol)>.005f||mute!=lastMute)&&!isOpen){
+      hud=mute?0:(int)std::lround(v*100); peekUntil=GetTickCount64()+1800; place(); }
+    lastVol=v; lastMute=mute; }
+  SYSTEM_POWER_STATUS ps;
+  if(GetSystemPowerStatus(&ps)){
+    if(lastAc>=0&&ps.ACLineStatus!=lastAc&&!isOpen) peek(ps.ACLineStatus==1?L"\u26A1 Charging "+std::to_wstring(ps.BatteryLifePercent)+L"%":wstring(L"On battery"));
+    lastAc=ps.ACLineStatus; }
+}
+void loadArt(){
+  using namespace winrt::Windows::Storage::Streams;
+  delete art; art=nullptr; tint=0xFF232327;
+  try{
+    if(!media) return; auto session=media.GetCurrentSession(); if(!session) return;
+    auto thumbRef=session.TryGetMediaPropertiesAsync().get().Thumbnail(); if(!thumbRef) return;
+    auto in=thumbRef.OpenReadAsync().get(); Buffer buf((uint32_t)in.Size());
+    auto got=in.ReadAsync(buf,buf.Capacity(),InputStreamOptions::None).get();
+    IStream* st=SHCreateMemStream(got.data(),got.Length()); if(!st) return;
+    { Gdiplus::Bitmap full(st); art=new Gdiplus::Bitmap(96,96); Gdiplus::Graphics g(art); g.DrawImage(&full,0,0,96,96); }
+    st->Release();
+    Gdiplus::Bitmap one(1,1); Gdiplus::Graphics g(&one); g.DrawImage(art,0,0,1,1);
+    Gdiplus::Color c; one.GetPixel(0,0,&c);
+    tint=0xFF000000|(c.GetR()/2)<<16|(c.GetG()/2)<<8|(c.GetB()/2);
+  }catch(...){}
+}
+void drawArt(int x,int y,int d,int radius){
+  Gdiplus::Graphics g(dc); Gdiplus::GraphicsPath p;
+  roundPath(p,(float)S(x),(float)S(y+dy()),(float)S(d),(float)S(d),(float)S(radius*2));
+  g.SetClip(&p); g.DrawImage(art,S(x),S(y+dy()),S(d),S(d));
+}
+void aura(RECT c){ // glowing rim that pulses with the sound
+  using namespace Gdiplus;
+  Graphics g(dc); g.SetSmoothingMode(SmoothingModeAntiAlias); GraphicsPath p;
+  roundPath(p,1.5f,1.5f,c.right-4.f,c.bottom-4.f,(float)std::min<int>(S(56),std::min(c.right,c.bottom)));
+  LinearGradientBrush b(RectF(0,0,(float)c.right,(float)c.bottom),Color(255,255,55,95),Color(255,10,132,255),(float)fmod(GetTickCount64()/12.0,360.0));
+  Pen pen(&b,1.5f+level*S(4)); g.DrawPath(&pen,&p);
+}
 void pickColour(){
   KillTimer(win,5);
   POINT m; GetCursorPos(&m); HDC sc=GetDC(nullptr); COLORREF c=GetPixel(sc,m.x,m.y); ReleaseDC(nullptr,sc);
@@ -215,9 +272,14 @@ void draw(){
   wchar_t clock[16]; swprintf(clock,16,L"%d:%02d",left/60,left%60);
   if(!isOpen){
     RECT c; GetClientRect(win,&c);
-    if(peekUntil){ btn(10,10,36,36,L"\uE8D6",0xFFFF375F,0xFFBF5AF2,[]{},true,36); text(56,8,180,40,note); }
+    if(peekUntil){ if(hud>=0){
+        text(16,8,32,40,L"\uE767",DT_CENTER,18,RGB(255,255,255),L"Segoe MDL2 Assets");
+        fill((float)S(56),(float)S(25),(float)S(140),(float)S(6),(float)S(6),0xFF3A3A3F,0xFF3A3A3F);
+        if(hud) fill((float)S(56),(float)S(25),(float)S(6+hud*134/100),(float)S(6),(float)S(6),0xFF64D2FF,0xFF0A84FF);
+        text(200,8,38,40,std::to_wstring(hud),DT_RIGHT); }
+      else { if(art&&note==song) drawArt(10,10,36,12); else btn(10,10,36,36,L"\uE8D6",0xFFFF375F,0xFFBF5AF2,[]{},true,36); text(56,8,180,40,note); } }
     else if(left) text(0,int(c.bottom/k)/2-10,cfg.w,20,std::to_wstring((left+59)/60)+L"m",DT_CENTER,12,RGB(255,159,10));
-    else if(playing) bars(c.right/2.f-S(9),c.bottom/2.f,(float)S(24),4);
+    else if(playing){ if(art) drawArt((cfg.w-26)/2,12,26,9); bars(c.right/2.f-S(9),c.bottom/2.f+(art?S(14):0),(float)S(24),4); }
     else { DWORD dot[]={0xFFFF375F,0xFF30D158,0xFF0A84FF};
       for(int i=0;i<3;i++) fill(c.right/2.f-S(3),c.bottom/2.f+S(i*12-15),(float)S(6),(float)S(6),(float)S(6),dot[i],dot[i]); }
     return;
@@ -228,8 +290,8 @@ void draw(){
     wchar_t d[64]; GetDateFormatW(LOCALE_USER_DEFAULT,0,&t,L"dddd, d MMMM",d,64); text(22,46,150,18,d,DT_LEFT,12,RGB(150,150,160));
     text(172,46,146,18,L"CPU "+std::to_wstring(cpu)+L"%  RAM "+std::to_wstring(ram)+L"%",DT_RIGHT,12,RGB(100,210,255));
     if(ps.BatteryLifePercent<=100) text(220,18,98,24,std::to_wstring(ps.BatteryLifePercent)+(ps.ACLineStatus==1?L"% \u26A1":L"%"),DT_RIGHT,14,RGB(48,209,88));
-    fill((float)S(12),(float)S(72+dy()),(float)S(316),(float)S(102),(float)S(32),0xFF232327,0xFF161619);
-    text(26,80,262,24,song.empty()?L"Nothing playing":song); bars((float)S(298),(float)S(92+dy()),(float)S(18),4);
+    fill((float)S(12),(float)S(72+dy()),(float)S(316),(float)S(102),(float)S(32),tint,0xFF161619); if(art) drawArt(24,78,32,9);
+    text(art?64:26,82,art?226:262,24,song.empty()?L"Nothing playing":song); bars((float)S(298),(float)S(92+dy()),(float)S(18),4);
     auto ctl=[](int cmd){ try{ if(!media) return; auto s=media.GetCurrentSession(); if(!s) return;
       if(cmd<0) s.TrySkipPreviousAsync(); else if(cmd>0) s.TrySkipNextAsync(); else s.TryTogglePlayPauseAsync(); }catch(...){} };
     const DWORD grey=0xFF3A3A3F, dim=0xFF2A2A2E;
@@ -326,7 +388,7 @@ void paint(){
   backdrop(c);
   HFONT font=CreateFontW(-S(14),0,0,0,400,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Segoe UI");
   auto oldFont=SelectObject(dc,font); SetBkMode(dc,TRANSPARENT); SetTextColor(dc,RGB(245,245,247));
-  busy=false; btns.clear(); draw();
+  busy=false; btns.clear(); draw(); if(playing) aura(c);
   BitBlt(screen,0,0,c.right,c.bottom,dc,0,0,SRCCOPY);
   SelectObject(dc,oldFont); DeleteObject(font); SelectObject(dc,old); DeleteObject(bmp); DeleteDC(dc); EndPaint(win,&ps);
   // live view is composed by Windows (DWM), so it costs almost nothing
@@ -357,7 +419,9 @@ void refresh(){
     auto m=s.TryGetMediaPropertiesAsync().get();
     song=wstring(m.Title())+L"  "+wstring(m.Artist());
   }}catch(...){}
-  static wstring prev; if(!song.empty()&&song!=prev){ prev=song; if(!isOpen) peek(song); }
+  static wstring prev; static int tries;
+  if(song!=prev){ prev=song; tries=3; if(!isOpen&&!song.empty()){ loadArt(); peek(song); } }
+  if(tries>0){ tries--; loadArt(); }
   ULONGLONG now=GetTickCount64();
   if(timerEnd&&now>=timerEnd){ timerEnd=0; MessageBeep(MB_ICONASTERISK); tab=5; isOpen=true; place(); }
   if(peekUntil&&now>=peekUntil){ peekUntil=0; place(); }
@@ -383,6 +447,7 @@ LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM w,LPARAM l){
     if(w==3){ refresh(); return 0; }
     if(w==4){ tick(); return 0; }
     if(w==5){ pickColour(); return 0; }
+    if(w==6){ watch(); return 0; }
     KillTimer(h,w); isOpen=w==1; peekUntil=0; place(); return 0;
   case WM_LBUTTONUP: case WM_RBUTTONUP:{
     if(thumb&&PtInRect(&liveRect,pt)){ // replay the click in the real window
@@ -431,7 +496,7 @@ int WINAPI wWinMain(HINSTANCE inst,HINSTANCE,PWSTR,int){
   RegisterClassW(&wc);
   win=CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW|WS_EX_LAYERED,wc.lpszClassName,L"SideNotch",WS_POPUP,0,0,1,1,nullptr,nullptr,inst,nullptr);
   place(); ShowWindow(win,SW_SHOWNOACTIVATE);
-  AddClipboardFormatListener(win); DragAcceptFiles(win,TRUE); SetTimer(win,3,1000,nullptr);
+  AddClipboardFormatListener(win); DragAcceptFiles(win,TRUE); initAudio(); SetTimer(win,6,150,nullptr); SetTimer(win,3,1000,nullptr);
   MSG m; while(GetMessageW(&m,nullptr,0,0)){ TranslateMessage(&m); DispatchMessageW(&m); }
   return 0;
 }
