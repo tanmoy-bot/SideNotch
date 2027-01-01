@@ -115,7 +115,7 @@ void place(){
   int w=S(cfg.w), h=S(playing?cfg.h*7/5:cfg.h);
   if(isOpen){ w=S(tab==1&&live?560:340); h=S(tab==0?190:tab==1?(live?580:240):tab==2?520:tab==3?240:480); }
   int x=cfg.left?a.left:a.right-w;
-  int y=std::max((int)a.top,std::min(a.top+(a.bottom-a.top)*cfg.pos/100,(int)a.bottom-h));
+  int y=std::max((int)a.top,std::min<int>(a.top+(a.bottom-a.top)*cfg.pos/100,(int)a.bottom-h));
   SetWindowPos(win,HWND_TOPMOST,x,y,w,h,SWP_NOACTIVATE);
   int r=S(36);
   SetWindowRgn(win,CreateRoundRectRgn(cfg.left?-r:0,0,cfg.left?w+1:w+r,h+1,r,r),TRUE);
