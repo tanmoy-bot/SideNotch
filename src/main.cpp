@@ -144,7 +144,7 @@ ULONGLONG peekUntil,timerEnd; wstring note;
 void place(){
   tw=S(cfg.w); th=S(playing?cfg.h*7/5:cfg.h);
   if(!isOpen&&peekUntil){ tw=S(250); th=S(56); }
-  if(isOpen){ int hs[]={420,live?514:170,440,370,356,210}; tw=S(tab==1&&live?560:340); th=S(hs[tab]); }
+  if(isOpen){ int hs[]={495,live?514:170,440,370,356,210,380}; tw=S(tab==1&&live?560:340); th=S(hs[tab]); }
   static int last=-9; int state=isOpen?tab:peekUntil?-2:-1;
   if(state!=last){ last=state; slide=1; }
   InvalidateRect(win,nullptr,FALSE); animate(15);
@@ -196,6 +196,20 @@ void backdrop(RECT c){
 }
 struct Item { const wchar_t *name,*glyph; DWORD top,bot; std::function<void()> f; };
 
+std::vector<wstring> drops; HWND lastFg; int cpu,ram; POINT downPt;
+void drag(wstring path){
+  IShellItem* item; if(FAILED(SHCreateItemFromParsingName(path.c_str(),nullptr,IID_PPV_ARGS(&item)))) return;
+  IDataObject* data;
+  if(SUCCEEDED(item->BindToHandler(nullptr,BHID_DataObject,IID_PPV_ARGS(&data)))){
+    DWORD effect; SHDoDragDrop(win,data,nullptr,DROPEFFECT_COPY|DROPEFFECT_LINK,&effect); data->Release(); }
+  item->Release();
+}
+void pickColour(){
+  KillTimer(win,5);
+  POINT m; GetCursorPos(&m); HDC sc=GetDC(nullptr); COLORREF c=GetPixel(sc,m.x,m.y); ReleaseDC(nullptr,sc);
+  wchar_t hex[8]; swprintf(hex,8,L"#%02X%02X%02X",GetRValue(c),GetGValue(c),GetBValue(c));
+  setClip(CF_UNICODETEXT,hex,sizeof hex); peek(wstring(hex)+L" copied");
+}
 void draw(){
   ULONGLONG now=GetTickCount64(); int left=timerEnd>now?(int)((timerEnd-now+999)/1000):0;
   wchar_t clock[16]; swprintf(clock,16,L"%d:%02d",left/60,left%60);
@@ -211,7 +225,8 @@ void draw(){
   if(tab==0){
     SYSTEMTIME t; GetLocalTime(&t); SYSTEM_POWER_STATUS ps; GetSystemPowerStatus(&ps);
     wchar_t b[32]; swprintf(b,32,L"%02d:%02d",t.wHour,t.wMinute); text(22,12,160,36,b,DT_LEFT,30);
-    wchar_t d[64]; GetDateFormatW(LOCALE_USER_DEFAULT,0,&t,L"dddd, d MMMM",d,64); text(22,46,200,18,d,DT_LEFT,12,RGB(150,150,160));
+    wchar_t d[64]; GetDateFormatW(LOCALE_USER_DEFAULT,0,&t,L"dddd, d MMMM",d,64); text(22,46,150,18,d,DT_LEFT,12,RGB(150,150,160));
+    text(172,46,146,18,L"CPU "+std::to_wstring(cpu)+L"%  RAM "+std::to_wstring(ram)+L"%",DT_RIGHT,12,RGB(100,210,255));
     if(ps.BatteryLifePercent<=100) text(220,18,98,24,std::to_wstring(ps.BatteryLifePercent)+(ps.ACLineStatus==1?L"% \u26A1":L"%"),DT_RIGHT,14,RGB(48,209,88));
     fill((float)S(12),(float)S(72+dy()),(float)S(316),(float)S(102),(float)S(32),0xFF232327,0xFF161619);
     text(26,80,262,24,song.empty()?L"Nothing playing":song); bars((float)S(298),(float)S(92+dy()),(float)S(18),4);
@@ -235,13 +250,19 @@ void draw(){
       {L"Desk left",L"\uE72B",0xFFC792FF,0xFF7B2FF7,[]{chord({VK_CONTROL,VK_LWIN,VK_LEFT});}},
       {L"Desk right",L"\uE72A",0xFFC792FF,0xFF7B2FF7,[]{chord({VK_CONTROL,VK_LWIN,VK_RIGHT});}},
       {L"Mute",L"\uE74F",0xFF8E9AAF,0xFF4A5568,[]{chord({VK_VOLUME_MUTE});}},
-      {L"Settings",L"\uE713",0xFFAEAEB2,0xFF5A5A5F,[]{go(4);}}};
-    for(int i=0;i<12;i++){ int x=24+i%4*80, y=186+i/4*76;
+      {L"Settings",L"\uE713",0xFFAEAEB2,0xFF5A5A5F,[]{go(4);}},
+      {L"Drop",L"\uE896",0xFF7D7AFF,0xFF3634A3,[]{go(6);}},
+      {L"Colour",L"\uE790",0xFFFF6FD8,0xFF3813C2,[]{isOpen=false; peek(L"Point at a colour\u2026"); SetTimer(win,5,3000,nullptr);}},
+      {L"Pin",L"\uE718",0xFF40C8E0,0xFF0071A4,[]{ if(!lastFg) return; bool top=GetWindowLongW(lastFg,GWL_EXSTYLE)&WS_EX_TOPMOST;
+        SetWindowPos(lastFg,top?HWND_NOTOPMOST:HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
+        isOpen=false; peek(top?L"Unpinned":L"Pinned on top"); }},
+      {L"Emoji",L"\uE76E",0xFFFFD60A,0xFFFF9500,[]{ SetForegroundWindow(lastFg); chord({VK_LWIN,VK_OEM_PERIOD}); }}};
+    for(int i=0;i<16;i++){ int x=24+i%4*80, y=186+i/4*76;
       btn(x,y,52,52,items[i].glyph,items[i].top,items[i].bot,items[i].f,true,28);
       text(x-14,y+55,80,16,items[i].name,DT_CENTER,11,RGB(190,190,198)); }
     return;
   }
-  const wchar_t* titles[]={L"",L"Claude",L"Shelf",L"Calculator",L"Settings",L"Timer"};
+  const wchar_t* titles[]={L"",L"Claude",L"Shelf",L"Calculator",L"Settings",L"Timer",L"Edge Drop"};
   btn(14,14,32,32,L"\uE72B",0xFF3A3A3F,0xFF2A2A2E,[]{go(0);},true,32); text(56,14,250,32,titles[tab],DT_LEFT,18);
   const DWORD g1=0xFF2C2C30, g2=0xFF1F1F22, o1=0xFFFF9F0A, o2=0xFFE07B00;
   if(tab==1){
@@ -280,6 +301,16 @@ void draw(){
     }
     btn(16,y+2,308,30,L"Quit",0xFFFF6961,0xFFC1121F,[]{DestroyWindow(win);});
   }
+  if(tab==6){
+    if(drops.empty()) text(20,60,300,24,L"Drag files onto the notch to park them");
+    for(size_t i=0;i<drops.size();i++){
+      wstring path=drops[i];
+      btn(16,56+(int)i*34,308,30,fs::path(path).filename().wstring(),0xFF2C2C30,0xFF1F1F22,
+        [=]{ShellExecuteW(nullptr,L"open",path.c_str(),nullptr,nullptr,SW_SHOW);},false,18,
+        [=]{drops.erase(std::remove(drops.begin(),drops.end(),path),drops.end());});
+    }
+    if(!drops.empty()) btn(16,338,308,30,L"Clear all",0xFFFF6961,0xFFC1121F,[]{drops.clear();});
+  }
   if(tab==5){
     text(20,52,300,64,clock,DT_CENTER,50,RGB(255,159,10));
     int mins[]={1,5,25};
@@ -313,6 +344,13 @@ void paint(){
 }
 
 void refresh(){
+  static ULONGLONG lastIdle,lastTotal; FILETIME fi,fk,fu; GetSystemTimes(&fi,&fk,&fu);
+  auto num=[](FILETIME t){ return ((ULONGLONG)t.dwHighDateTime<<32)|t.dwLowDateTime; };
+  ULONGLONG idle=num(fi), total=num(fk)+num(fu);
+  if(total>lastTotal) cpu=int(100-(idle-lastIdle)*100/(total-lastTotal));
+  lastIdle=idle; lastTotal=total;
+  MEMORYSTATUSEX mem{sizeof mem}; GlobalMemoryStatusEx(&mem); ram=mem.dwMemoryLoad;
+  if(GetForegroundWindow()&&GetForegroundWindow()!=win) lastFg=GetForegroundWindow();
   bool was=playing; playing=false; song.clear();
   try{ if(media) if(auto s=media.GetCurrentSession()){
     playing=s.GetPlaybackInfo().PlaybackStatus()==GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
@@ -334,12 +372,17 @@ LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM w,LPARAM l){
   case WM_ERASEBKGND: return 1;
   case WM_CLIPBOARDUPDATE: capture(); InvalidateRect(h,nullptr,FALSE); return 0;
   case WM_MOUSEMOVE:{
+    if(isOpen&&tab==6&&(w&MK_LBUTTON)&&(abs(pt.x-downPt.x)>S(5)||abs(pt.y-downPt.y)>S(5))){
+      int i=int((downPt.y/k-56)/34);
+      if(downPt.y>=S(56)&&i<(int)drops.size()) drag(drops[i]);
+      return 0; }
     TRACKMOUSEEVENT t{sizeof t,TME_LEAVE,h,0}; TrackMouseEvent(&t);
     KillTimer(h,2); animate(15); if(!isOpen) SetTimer(h,1,cfg.open,nullptr); return 0; }
   case WM_MOUSELEAVE: animate(15); KillTimer(h,1); SetTimer(h,2,cfg.close,nullptr); return 0;
   case WM_TIMER:
     if(w==3){ refresh(); return 0; }
     if(w==4){ tick(); return 0; }
+    if(w==5){ pickColour(); return 0; }
     KillTimer(h,w); isOpen=w==1; peekUntil=0; place(); return 0;
   case WM_LBUTTONUP: case WM_RBUTTONUP:{
     if(thumb&&PtInRect(&liveRect,pt)){ // replay the click in the real window
@@ -363,6 +406,14 @@ LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM w,LPARAM l){
     else if(w==22){ if(OpenClipboard(h)){ if(HANDLE g=GetClipboardData(CF_UNICODETEXT)){ s+=(const wchar_t*)GlobalLock(g); GlobalUnlock(g);} CloseClipboard(); } }
     else if(w>=32) s+=(wchar_t)w;
     InvalidateRect(h,nullptr,FALSE); return 0; }
+  case WM_LBUTTONDOWN: downPt=pt; return 0;
+  case WM_DROPFILES:{
+    HDROP d=(HDROP)w; UINT n=DragQueryFileW(d,0xFFFFFFFF,nullptr,0);
+    for(UINT i=0;i<n;i++){ wchar_t file[MAX_PATH]; DragQueryFileW(d,i,file,MAX_PATH);
+      if(std::find(drops.begin(),drops.end(),wstring(file))==drops.end()) drops.insert(drops.begin(),file); }
+    DragFinish(d); if(drops.size()>8) drops.resize(8);
+    if(isOpen) go(6); else { tab=6; peek(L"Added to Edge Drop"); }
+    return 0; }
   case WM_DESTROY: PostQuitMessage(0); return 0;
   }
   return DefWindowProcW(h,msg,w,l);
@@ -371,7 +422,7 @@ LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM w,LPARAM l){
 int WINAPI wWinMain(HINSTANCE inst,HINSTANCE,PWSTR,int){
   SetProcessDPIAware();
   HDC s=GetDC(nullptr); k=GetDeviceCaps(s,LOGPIXELSX)/96.f; ReleaseDC(nullptr,s);
-  winrt::init_apartment();
+  winrt::init_apartment(winrt::apartment_type::single_threaded); OleInitialize(nullptr);
   ULONG_PTR token; Gdiplus::GdiplusStartupInput gin; Gdiplus::GdiplusStartup(&token,&gin,nullptr);
   wchar_t app[MAX_PATH]; SHGetFolderPathW(nullptr,CSIDL_APPDATA,nullptr,0,app);
   dir=wstring(app)+L"\\SideNotch"; fs::create_directories(dir); settings(false);
@@ -380,7 +431,7 @@ int WINAPI wWinMain(HINSTANCE inst,HINSTANCE,PWSTR,int){
   RegisterClassW(&wc);
   win=CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW|WS_EX_LAYERED,wc.lpszClassName,L"SideNotch",WS_POPUP,0,0,1,1,nullptr,nullptr,inst,nullptr);
   place(); ShowWindow(win,SW_SHOWNOACTIVATE);
-  AddClipboardFormatListener(win); SetTimer(win,3,1000,nullptr);
+  AddClipboardFormatListener(win); DragAcceptFiles(win,TRUE); SetTimer(win,3,1000,nullptr);
   MSG m; while(GetMessageW(&m,nullptr,0,0)){ TranslateMessage(&m); DispatchMessageW(&m); }
   return 0;
 }
